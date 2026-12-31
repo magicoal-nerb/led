@@ -1,6 +1,18 @@
 # led
-lua editor ok
+lua editor ok. doesn't rlly need to be but was made for a friend
 
+## features
+- gap buffer system to reduce insertion/deletion overhead cost (was the least friction to implement compared to a piece tree)
+- undo/redo
+- copy/paste
+- cut
+- zoom
+- move lines (alt)
+- selection
+- syntax highlighting
+- ctrl hotkeys and such i guess
+
+## screenshots
 <img width="1169" height="1073" alt="image" src="https://github.com/user-attachments/assets/c97736cd-4fe3-405e-8f24-8d480c7c0d83" />
 
 ## usage
