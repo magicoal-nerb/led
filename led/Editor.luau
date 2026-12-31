@@ -13,8 +13,6 @@
 -- Stuff within that gap interval is not yet considered as part of the string.
 -- magicoal_nerb
 
-local TextService = game:GetService("TextService")
-
 const kMaxHistory = 200
 const kInitialGap = 512
 const kNewline = 10
