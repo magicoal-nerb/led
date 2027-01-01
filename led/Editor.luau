@@ -18,6 +18,13 @@ const kInitialGap = 512
 const kNewline = 10
 const kTab = 9
 
+export type MatchResult = {
+	line: number,
+	start: number,
+	finish: number,
+	text: string,
+}
+
 export type HistoryEntry = {
 	low: number,
 	deleted: string,
@@ -122,20 +129,20 @@ local function moveGap(self: Editor, pos: number)
 	if pos == self.gapStart then
 		return
 	end
-	
+
 	local gapLen = self.gapEnd - self.gapStart
 	if pos < self.gapStart then
 		-- We're editing to the left of our selection/gap
 		-- AAABBBBBBBBBBBBB
 		-- ^  [start   end]
-		
+
 		local count = self.gapStart - pos
 		buffer.copy(self.buf, self.gapEnd - count, self.buf, pos, count)
 	else
 		-- We're editing to the right of our selection/gap
 		-- BBBBBBBBBBBBBAAAA
 		-- [start   end] ^
-		
+
 		local count = pos - self.gapStart
 		buffer.copy(self.buf, self.gapStart, self.buf, self.gapEnd, count)
 	end
@@ -296,6 +303,20 @@ local function applyReplace(self: Editor, low: number, high: number, text: strin
 	})
 end
 
+-- Gets the line content
+local function getLine(self: Editor, line: number): string
+	local start = Editor.getLineStart(self, line)
+	local finish = Editor.getStartEnd(self, start)
+	return Editor.slice(self, start, finish)
+end
+
+-- Writes the line content
+local function writeLine(self: Editor, line: number, text: string)
+	local start = Editor.getLineStart(self, line)
+	local finish = Editor.getStartEnd(self, start)
+	applyRawReplace(self, start, finish, text)
+end
+
 function Editor.undo(self: Editor): boolean
 	local entry = table.remove(self.undoStack)
 	if not entry then
@@ -430,7 +451,7 @@ function Editor.getLineOf(self: Editor, goal: number): number
 	if clamped <= gapStart then
 		return line
 	end
-	
+
 	-- Kay then we check the rest after gap end
 	local rightEnd = clamped + gapLen
 	for i = gapEnd, rightEnd - 1 do
@@ -478,6 +499,7 @@ function Editor.getStartEnd(self: Editor, cursor: number): number
 		if buffer.readu8(buf, pos) == kNewline then
 			return pos
 		end
+
 		pos += 1
 	end
 
@@ -485,6 +507,7 @@ function Editor.getStartEnd(self: Editor, cursor: number): number
 		if buffer.readu8(buf, pos + gapLen) == kNewline then
 			return pos
 		end
+
 		pos += 1
 	end
 
@@ -508,7 +531,7 @@ function Editor.getSelectionRects(self: Editor, charWidth: number, lineHeight: n
 
 	local startLine = math.max(selStartLine, firstVisibleLine)
 	local endLine = math.min(selEndLine, lastVisibleLine)
-	
+
 	for line = startLine, endLine do
 		local lineStart = Editor.getLineStart(self, line)
 		if lineStart > self.totalLength then
@@ -533,7 +556,7 @@ function Editor.getSelectionRects(self: Editor, charWidth: number, lineHeight: n
 		if width <= 0 then
 			continue
 		end
-		
+
 		-- We have a legit rect width yay :D
 		table.insert(rects, {
 			x = x,
@@ -814,6 +837,286 @@ function Editor.backspace(self: Editor, ctrl: boolean)
 	applyReplace(self, math.max(low, 0), high, "", false)
 end
 
+-- Matches stuff w/ a pattern. Most useful for Regex finding, extracting stuff for an LSP (i might add a basic one soon lol)
+function Editor.match(self: Editor, pattern: string, caseSensitive: boolean?): { MatchResult }
+	local results: { MatchResult } = {}
+	if #pattern == 0 or self.totalLength == 0 then
+		-- Well it's empty so nothing lol
+		return results
+	end
+
+	local full = Editor.slice(self, 0, self.totalLength)
+	local hay = if caseSensitive == false then string.lower(full) else full
+	local needle = if caseSensitive == false then string.lower(pattern) else pattern
+
+	local line = 1
+	local lastScanPos = 1
+	local searchPos = 1
+
+	while searchPos <= #hay do
+		local ok, start, finish = pcall(string.find, hay, needle, searchPos, false)
+		if not ok or not start or not finish then
+			-- Couldnt find anything!
+			break
+		end
+
+		-- Guard against zero-length patterns (like "a*" or "^") to avoid infinite loops
+		if finish < start then
+			searchPos = start + 1
+			continue
+		end
+
+		-- Incrementally count newlines between the previous match and this match in O(n) total
+		for i = lastScanPos, start - 1 do
+			if string.byte(full, i) == kNewline then
+				line += 1
+			end
+		end
+		
+		-- Cool, we found a match!
+		lastScanPos = start
+		table.insert(results, {
+			line = line,
+			start = start - 1,
+			finish = finish,
+			text = string.sub(full, start, finish),
+		})
+
+		searchPos = finish + 1
+	end
+
+	return results
+end
+
+function Editor.comment(self: Editor)
+	local origAnchor, origHead = self.anchor, self.head
+	local low, high = math.min(origAnchor, origHead), math.max(origAnchor, origHead)
+
+	local effectiveHigh = if high > low and Editor.byteAt(self, high - 1) == kNewline then high - 1 else high
+	local firstLine = Editor.getLineOf(self, low)
+	local lastLine = Editor.getLineOf(self, effectiveHigh)
+
+	local blockStart = Editor.getLineStart(self, firstLine)
+	local blockEnd = Editor.getStartEnd(self, effectiveHigh)
+	local beforeBlock = Editor.slice(self, blockStart, blockEnd)
+	
+	local allCommented = true
+	local hasNonEmpty = false
+	local minIndent = math.huge
+
+	-- Make sure everything there was all commented in order
+	-- to uncomment everything
+	for ln = firstLine, lastLine do
+		-- Skip whitespace at the beginning...
+		local line = getLine(self, ln)
+		local indent, rest = string.match(line, "^([ \t]*)(.*)$")
+		if not rest or #rest <= 0 then
+			continue
+		end
+		
+		hasNonEmpty = true
+		minIndent = math.min(minIndent, #(indent :: string))
+		
+		if string.sub(rest, 1, 2) ~= "--" then
+			-- Welp, that's a shame
+			allCommented = false
+		end
+	end
+
+	if not hasNonEmpty then
+		-- Alright then we just comment first line
+		minIndent = 0
+		allCommented = false
+	end
+
+	local anchor, head = origAnchor, origHead
+	for ln = firstLine, lastLine do
+		local lineStart = Editor.getLineStart(self, ln)
+		local line = getLine(self, ln)
+		local delta = 0
+
+		if allCommented then
+			-- We'll uncomment by removing the --
+			local prefix, after = string.match(line, "^([ \t]*)%-%- ?(.*)$")
+			if prefix and after then
+				local updated = prefix .. after
+				writeLine(self, ln, updated)
+				delta = #updated - #line
+			end
+		elseif not hasNonEmpty or string.match(line, "[^ \t]") then
+			-- We'll comment by doing the --
+			local pos = math.min(#line, minIndent :: number)
+			local updated = string.sub(line, 1, pos) .. "-- " .. string.sub(line, pos + 1)
+			writeLine(self, ln, updated)
+			delta = 3
+		end
+
+		if delta ~= 0 then
+			if anchor >= lineStart then
+				anchor = math.max(lineStart, anchor + delta)
+			end
+			if head >= lineStart then
+				head = math.max(lineStart, head + delta)
+			end
+		end
+	end
+	
+	local afterBlock = Editor.slice(self, blockStart, Editor.getStartEnd(self, Editor.getLineStart(self, lastLine)))
+	if beforeBlock == afterBlock then
+		-- So nothing happened
+		return
+	end
+
+	self.anchor = anchor
+	self.head = head
+	self.lastEditKind = "other"
+
+	pushUndoEntry(self, {
+		low = blockStart,
+		deleted = beforeBlock,
+		inserted = afterBlock,
+		beforeAnchor = origAnchor,
+		beforeHead = origHead,
+		afterAnchor = anchor,
+		afterHead = head,
+	})
+end
+
+-- Gets the bounds of the current word (same idea behind the ctrl+left/right)
+function Editor.getWordBounds(self: Editor, pos: number): (number, number)
+	if self.totalLength == 0 then
+		-- It's empty lol
+		return 0, 0
+	end
+
+	local idx = math.clamp(pos, 0, self.totalLength - 1)
+	local b = Editor.byteAt(self, idx)
+	if b == kNewline then
+		-- Just only select the newline stuff
+		return idx, idx + 1
+	end
+
+	local match = classify(b)
+	local low = idx
+	while low > 0 do
+		-- Kay expand leftwards
+		local prev = Editor.byteAt(self, low - 1)
+		if prev == kNewline or not match(prev) then
+			break
+		end
+		
+		low -= 1
+	end
+
+	local high = idx + 1
+	while high < self.totalLength do
+		-- Kay expand rightwards
+		local nextByte = Editor.byteAt(self, high)
+		if nextByte == kNewline or not match(nextByte) then
+			break
+		end
+		
+		high += 1
+	end
+
+	-- Thats it
+	return low, high
+end
+
+-- For the awesome tab pressing stuff
+function Editor.tab(self: Editor, shift: boolean)
+	local origAnchor, origHead = self.anchor, self.head
+	local low, high = math.min(origAnchor, origHead), math.max(origAnchor, origHead)
+
+	if low == high and not shift then
+		-- Alright just insert a normal tab
+		Editor.insert(self, "\t")
+		return
+	end
+
+	-- Don't include next line if we're selecting a newline character
+	local effectiveHigh = if high > low and Editor.byteAt(self, high - 1) == kNewline then high - 1 else high
+	local firstLine = Editor.getLineOf(self, low)
+	local lastLine = Editor.getLineOf(self, effectiveHigh)
+
+	local blockStart = Editor.getLineStart(self, firstLine)
+	local blockEnd = Editor.getStartEnd(self, effectiveHigh)
+	local beforeBlock = Editor.slice(self, blockStart, blockEnd)
+
+	local anchor, head = origAnchor, origHead
+
+	for ln = firstLine, lastLine do
+		local lineStart = Editor.getLineStart(self, ln)
+		local line = getLine(self, ln)
+		local delta = 0
+
+		if shift then
+			if string.byte(line, 1) == kTab then
+				-- Case 1: we just add a tab
+				writeLine(self, ln, string.sub(line, 2))
+				delta = -1
+			elseif string.byte(line, 1) == string.byte(" ") then
+				-- Case 2: or spaces if needed
+				local spaces = 0
+				while spaces < self.tabSize and string.byte(line, spaces + 1) == string.byte(" ") do
+					spaces += 1
+				end
+				writeLine(self, ln, string.sub(line, spaces + 1))
+				delta = -spaces
+			end
+		else
+			-- Otherwise we just add a tab to that line
+			writeLine(self, ln, "\t" .. line)
+			delta = 1
+		end
+
+		if delta == 0 then
+			continue
+		end
+		
+		-- Update anchor and head positions to be accurate lol
+		if anchor > lineStart then
+			anchor = math.max(lineStart, anchor + delta)
+		end
+		
+		if head > lineStart then
+			head = math.max(lineStart, head + delta)
+		end
+	end
+
+	local afterBlock = Editor.slice(self, blockStart, Editor.getStartEnd(self, Editor.getLineStart(self, lastLine)))
+	if beforeBlock == afterBlock then
+		-- So nothing happened
+		return
+	end
+
+	self.anchor = anchor
+	self.head = head
+	self.lastEditKind = "other"
+
+	pushUndoEntry(self, {
+		low = blockStart,
+		deleted = beforeBlock,
+		inserted = afterBlock,
+		beforeAnchor = origAnchor,
+		beforeHead = origHead,
+		afterAnchor = anchor,
+		afterHead = head,
+	})
+end
+
+-- Jumps the caret to the start (or first non-whitespace char) of a line
+function Editor.gotoLine(self: Editor, line: number, col: number?)
+	local targetLine = math.max(1, math.floor(line))
+	local start = Editor.getLineStart(self, targetLine)
+	local finish = Editor.getStartEnd(self, start)
+	
+	-- Go within this lol
+	local pos = math.clamp(start + (col or 0), start, finish)
+	Editor.moveTo(self, pos, false)
+end
+
+-- Delete the current line lol
 function Editor.deleteLine(self: Editor)
 	local low, high = math.min(self.anchor, self.head), math.max(self.anchor, self.head)
 	if low == high then
