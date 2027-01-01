@@ -9,6 +9,8 @@ local TextService = game:GetService("TextService")
 local RunService = game:GetService("RunService")
 local Editor = require("./Editor")
 
+export type KeyCommand = (self: ScriptEditor, ctrl: boolean, shift: boolean, alt: boolean) -> boolean
+
 const kRepeatDelay = 0.35
 const kRepeatInterval = 0.03
 const kGutterWidth = 48
@@ -17,11 +19,13 @@ const kMinTextSize = 8
 const kMaxTextSize = 256
 
 const Theme = {
+	MatchHighlight = Color3.fromRGB(234, 92, 0),
 	Background = Color3.fromRGB(30, 30, 30),
 	Foreground = Color3.fromRGB(212, 212, 212),
 	GutterText = Color3.fromRGB(133, 133, 133),
 	Selection = Color3.fromRGB(38, 79, 120),
 	Caret = Color3.fromRGB(174, 175, 173),
+	
 	Keyword = "#569CD6",
 	String = "#CE9178",
 	Number = "#B5CEA8",
@@ -41,7 +45,10 @@ const Keywords: { [string]: boolean } = {
 	["and"] = true, ["break"] = true, ["do"] = true, ["else"] = true, ["elseif"] = true, ["end"] = true, ["false"] = true,
 	["for"] = true, ["function"] = true, ["if"] = true, ["in"] = true, ["local"] = true, ["nil"] = true, ["not"] = true,
 	["or"] = true, ["repeat"] = true, ["return"] = true, ["then"] = true, ["true"] = true, ["until"] = true, ["while"] = true,
-	["print"] = true, ["workspace"] = true, ["require"] = true, ["self"] = true,
+	["print"] = true, ["workspace"] = true, ["require"] = true, ["self"] = true, ["export"] = true, ["type"] = true, ["setmetatable"] = true,
+	["getfenv"] = true, ["newproxy"] = true, ["rawget"] = true, ["rawset"] = true, ["continue"] = true, ["getmetatable"] = true,
+	["CFrame"] = true, ["Vector3"] = true, ["Color3"] = true, ["const"] = true, ["table"] = true, ["math"] = true, ["game"] = true,
+	["string"] = true,
 }
 
 export type ScriptEditor = {
@@ -63,10 +70,47 @@ export type ScriptEditor = {
 	capsLock: boolean,
 	nextRepeatTime: number,
 
+	matchPool: { Frame },
+	matches: { Editor.MatchResult },
+	searchQuery: string,
+	activeModal: ("find" | "goto")?,
+	modalEditor: Editor.Editor,
+	modalPlaceholder: string,
+	modalFrame: Frame,
+	modalInputLabel: TextLabel,
+	modalCaret: Frame,
+	modalStatus: TextLabel,
+	
+	lastClickTime: number,
+	lastClickPos: number,
+	
 	connections: { RBXScriptConnection },
 }
 
 local ScriptEditor = {}
+
+-- Creating stuff
+local function e(kind: string, props: { [string]: any }, children: { [string]: Instance }?): any
+	local inst = Instance.new(kind)
+	for key, value in props do
+		if key ~= "Parent" then
+			(inst :: any)[key] = value
+		end
+	end
+
+	if children then
+		for name, child in children do
+			child.Name = name
+			child.Parent = inst
+		end
+	end
+
+	if props.Parent then
+		inst.Parent = props.Parent
+	end
+
+	return inst
+end
 
 -- Chord helpers
 local function isCtrlDown(): boolean
@@ -109,34 +153,48 @@ local function resolvePrintableChar(keyCode: Enum.KeyCode, shift: boolean): stri
 	end
 end
 
+local function escapeRichText(s: string): string
+	return (s:gsub("&", "&amp;")
+		:gsub("<", "&lt;")
+		:gsub(">", "&gt;")
+		:gsub('"', "&quot;")
+		:gsub("'", "&apos;"))
+end
+
 local function highlight(src: string): string
 	local spans: { string } = {}
 	local put = function(c: string, s: string): string
-		table.insert(spans, `<font color="{c}">{s}</font>`)
+		table.insert(spans, `<font color="{c}">{escapeRichText(s)}</font>`)
 		return `\1{#spans}\2`
 	end
 
 	-- make it so u cant escape richtext
 	src = src:gsub("[\1\2]", "")
-		:gsub("&", "&amp;")
-		:gsub("<", "&lt;")
-		:gsub(">", "&gt;")
-		:gsub('"', "&quot;")
-		:gsub("'", "&apos;")
 
-	-- string (just match quote, other stuff, followed by quot. Coulda done %b[] patterns though)
-	src = src:gsub("(&quot;.-&quot;)", function(s) return if s:find("\n", 1, true) then s else put(Theme.String, s) end)
-	src = src:gsub("(&apos;.-&apos;)", function(s) return if s:find("\n", 1, true) then s else put(Theme.String, s) end)
-
-	-- comment. match is pretty simple (just match -- w/ stuff that's non newline)
+	-- multiline comments & strings
+	src = src:gsub("%-%-%[(=*)%[.-%]%1%]", function(c) return put(Theme.Comment, c) end)
+	src = src:gsub("%[(=*)%[.-%]%1%]", function(s) return put(Theme.String, s) end)
 	src = src:gsub("%-%-[^\n]*", function(c) return put(Theme.Comment, c) end)
 
+	-- single-line strings and comments
+	src = src:gsub('("[^\n"]*")', function(s) return put(Theme.String, s) end)
+	src = src:gsub("('[^\n']*')", function(s) return put(Theme.String, s) end)
+	src = src:gsub("(`[^\n`]*`)", function(s) return put(Theme.String, s) end)
+
+	-- escape leftover raw text after strings/comments so quotes don't break escapes
+	src = src:gsub("([^\1\2]+)", escapeRichText)
+
+	-- attributes (@native, @checked, etc.)
+	src = src:gsub("(@[%a_][%w_]*)", function(a) return put(Theme.Keyword, a) end)
+
 	-- hex family (this one takes use of the [set] pattern in lua)
+	src = " " .. src
 	src = src:gsub("([^\1%w_])(0[xX][%da-fA-F_]+)%f[^%w_]", function(p, n) return p .. put(Theme.Number, n) end)
 	src = src:gsub("([^\1%w_])(0[bB][01_]+)%f[^%w_]", function(p, n) return p .. put(Theme.Number, n) end)
 
 	-- decimal family (matches stuff w/ _'s aswell)
 	src = src:gsub("([^\1%w_])(%d[%d_]*%.?[%d_]*)%f[^%w_]", function(p, n) return p .. put(Theme.Number, n) end)
+	src = string.sub(src, 2)
 
 	-- check for keywords (they are alphabetical or an underscore, followed by alphanumeric [or an underscore])
 	src = src:gsub("[%a_][%w_]*", function(w) return if Keywords[w] then put(Theme.Keyword, w) else w end)
@@ -155,6 +213,108 @@ local function getCurrentLineWithNewline(self: ScriptEditor): string
 	return Editor.slice(src, lineStart, lineEnd)
 end
 
+-- We jump to whatever match we found
+local function jumpToMatch(self: ScriptEditor, index: number)
+	local match = self.matches[index]
+	if not match then
+		return
+	end
+
+	Editor.moveTo(self.src, match.start, false)
+	Editor.moveTo(self.src, match.finish, true)
+	
+	self.modalStatus.Text = `{index}/{#self.matches}`
+	ScriptEditor.render(self)
+end
+
+-- Step where we want to given the match array
+local function stepFind(self: ScriptEditor, backwards: boolean)
+	local count = #self.matches
+	if count == 0 then
+		self.modalStatus.Text = "0/0"
+		return
+	end
+
+	local curLow = math.min(self.src.anchor, self.src.head)
+	if backwards then
+		for i = count, 1, -1 do
+			if self.matches[i].start < curLow then
+				jumpToMatch(self, i)
+				return
+			end
+		end
+		
+		-- Wrap to last
+		jumpToMatch(self, count)
+	else
+		for i = 1, count do
+			if self.matches[i].start > curLow then
+				jumpToMatch(self, i)
+				return
+			end
+		end
+		
+		-- Wrap to first
+		jumpToMatch(self, 1)
+	end
+end
+
+function ScriptEditor.renderMatches(self: ScriptEditor, lineHeight: number)
+	local pool = self.matchPool
+	local matches = self.matches
+
+	if #matches == 0 then
+		-- Hmm... nothing then
+		for i = 1, #pool do
+			pool[i].Visible = false
+		end
+		
+		return
+	end
+	
+	local src = self.src
+	local firstVisibleLine = src.canvasPosition
+	local lastVisibleLine = firstVisibleLine + src.canvasLines - 1
+	local poolIdx = 0
+
+	for _, match in matches do
+		if match.line < firstVisibleLine then
+			-- Well, we can't see this since it's before what we can see
+			continue
+		elseif match.line > lastVisibleLine then
+			-- Well, we can't see this since it's after what we can see
+			break
+		end
+
+		local lineStart = Editor.getLineStart(src, match.line)
+		local startCol = match.start - lineStart
+		local endCol = match.finish - lineStart
+		poolIdx += 1
+		
+		local frame = pool[poolIdx]
+		if not frame then
+			-- Create a frame!!
+			frame = e("Frame", {
+				BorderSizePixel = 0,
+				BackgroundColor3 = Theme.MatchHighlight,
+				BackgroundTransparency = 0.55,
+				ZIndex = math.max(0, self.textLabel.ZIndex - 2),
+				Parent = self.highlightFolder,
+			})
+			
+			pool[poolIdx] = frame
+		end
+
+		frame.Position = UDim2.fromOffset(startCol * self.charWidth, (match.line - firstVisibleLine) * lineHeight)
+		frame.Size = UDim2.fromOffset((endCol - startCol) * self.charWidth, lineHeight)
+		frame.Visible = true
+	end
+
+	for i = poolIdx + 1, #pool do
+		pool[i].Visible = false
+	end
+end
+
 function ScriptEditor.renderSelections(self: ScriptEditor, lineHeight: number)
 	local rects = Editor.getSelectionRects(self.src, self.charWidth, lineHeight)
 	local pool = self.highlightPool
@@ -163,12 +323,14 @@ function ScriptEditor.renderSelections(self: ScriptEditor, lineHeight: number)
 	for i, rect in rects do
 		local frame = pool[i]
 		if not frame then
-			frame = Instance.new("Frame")
-			frame.BorderSizePixel = 0
-			frame.BackgroundColor3 = Theme.Selection
-			frame.BackgroundTransparency = 0.25
-			frame.ZIndex = math.max(0, self.textLabel.ZIndex - 1)
-			frame.Parent = self.highlightFolder
+			frame = e("Frame", {
+				BorderSizePixel = 0,
+				BackgroundColor3 = Theme.Selection,
+				BackgroundTransparency = 0.25,
+				ZIndex = math.max(0, self.textLabel.ZIndex - 1),
+				Parent = self.highlightFolder,
+			})
+			
 			pool[i] = frame
 		end
 
@@ -242,104 +404,375 @@ function ScriptEditor.getSource(self: ScriptEditor): string
 	return Editor.slice(self.src, 0, self.src.totalLength)
 end
 
--- Crusty as hell rn, handles when a key is pressed
-function ScriptEditor.handleKey(self: ScriptEditor, keyCode: Enum.KeyCode, ctrl: boolean, shift: boolean, alt: boolean): boolean
-	local src = self.src
+local function renderModal(self: ScriptEditor)
+	if not self.activeModal then
+		return
+	end
 
-	if keyCode == Enum.KeyCode.CapsLock then
-		self.capsLock = not self.capsLock
-	elseif ctrl then
-		if keyCode == Enum.KeyCode.C then
-			local sel = Editor.getSelection(src)
-			self.clipboard = if #sel > 0 then sel else getCurrentLineWithNewline(self)
-			return false
-		elseif keyCode == Enum.KeyCode.X then
-			local low, high = math.min(src.anchor, src.head), math.max(src.anchor, src.head)
-			if low ~= high then
-				self.clipboard = Editor.slice(src, low, high)
-				Editor.replace(src, low, high, "")
-			else
-				self.clipboard = getCurrentLineWithNewline(self)
-				Editor.deleteLine(src)
-			end
+	local modalEditor = self.modalEditor
+	if modalEditor.totalLength == 0 then
+		-- Well it's empty lol
+		self.modalInputLabel.TextColor3 = Theme.GutterText
+		self.modalInputLabel.Text = self.modalPlaceholder
+		self.modalCaret.Position = UDim2.fromOffset(0, 6)
+	else
+		-- Then we need to make it fit properly
+		self.modalInputLabel.TextColor3 = Theme.Foreground
+		self.modalInputLabel.Text = Editor.getRenderText(modalEditor)
 
-			ScriptEditor.render(self)
-			return true
-		elseif keyCode == Enum.KeyCode.Minus then
-			ScriptEditor.setFontSize(self, self.textLabel.TextSize - kZoomStep)
-			return true
-		elseif keyCode == Enum.KeyCode.Equals then
-			ScriptEditor.setFontSize(self, self.textLabel.TextSize + kZoomStep)
-			return true
-		elseif keyCode == Enum.KeyCode.Zero then
-			ScriptEditor.setFontSize(self, self.defaultTextSize)
-			return true
-		elseif keyCode == Enum.KeyCode.V then
-			if #self.clipboard > 0 then
-				Editor.insert(src, self.clipboard)
-				ScriptEditor.render(self)
-			end
+		-- Up to bound params lol
+		local oldSize = self.boundsParams.Size
+		self.boundsParams.Size = self.modalInputLabel.TextSize
+		self.boundsParams.Text = Editor.slice(modalEditor, 0, modalEditor.head)
+		
+		local caretX = if modalEditor.head > 0 then TextService:GetTextBoundsAsync(self.boundsParams).X else 0
+		self.boundsParams.Size = oldSize
+		self.boundsParams.Text = string.rep("m", 100)
 
-			return true
-		elseif keyCode == Enum.KeyCode.Z then
-			if shift then
-				Editor.redo(src)
-			else
-				Editor.undo(src)
-			end
+		self.modalCaret.Position = UDim2.fromOffset(caretX, 6)
+	end
+end
 
-			ScriptEditor.render(self)
-			return true
-		elseif keyCode == Enum.KeyCode.Y then
-			Editor.redo(src)
-			ScriptEditor.render(self)
-			return true
-		elseif keyCode == Enum.KeyCode.A then
-			Editor.moveTo(src, 0, false)
-			Editor.moveTo(src, src.totalLength, true)
-			ScriptEditor.render(self)
-			return false
-		elseif shift and keyCode == Enum.KeyCode.K then
-			Editor.deleteLine(src)
-			ScriptEditor.render(self)
-			return true
+local function closeModal(self: ScriptEditor)
+	-- Close the modal
+	self.activeModal = nil
+	self.modalFrame.Visible = false
+	table.clear(self.matches)
+	ScriptEditor.render(self)
+end
+
+local function updateLiveSearch(self: ScriptEditor)
+	self.searchQuery = Editor.slice(self.modalEditor, 0, self.modalEditor.totalLength)
+	self.matches = Editor.match(self.src, self.searchQuery, false)
+
+	-- Base cases
+	local count = #self.matches
+	if count == 0 then
+		self.modalStatus.Text = if #self.searchQuery > 0 then "0/0" else ""
+		return
+	end
+
+	-- Look at our smallest selection rn
+	local curLow = math.min(self.src.anchor, self.src.head)
+	local targetIdx = 1
+	for i, match in self.matches do
+		if match.start >= curLow then
+			-- First match we can select
+			targetIdx = i
+			break
 		end
 	end
 
-	if keyCode == Enum.KeyCode.Backspace then
-		Editor.backspace(src, ctrl)
-	elseif keyCode == Enum.KeyCode.Delete then
+	jumpToMatch(self, targetIdx)
+end
+
+-- Opens up that menu on the top right which helps with find and goto
+local function openModal(self: ScriptEditor, mode: "find" | "goto")
+	self.activeModal = mode
+	self.modalFrame.Visible = true
+
+	if mode == "find" then
+		local sel = Editor.getSelection(self.src)
+		if #sel > 0 and not string.find(sel, "\n", 1, true) then
+			self.searchQuery = sel
+		end
+		
+		self.modalPlaceholder = "Find (Lua pattern... ooo)"
+		self.modalEditor = Editor.new(self.searchQuery)
+		
+		Editor.moveTo(self.modalEditor, 0, false)
+		Editor.moveTo(self.modalEditor, self.modalEditor.totalLength, true)
+		updateLiveSearch(self)
+	else
+		table.clear(self.matches)
+		
+		local curLine = Editor.getLineOf(self.src, self.src.head)
+		local maxLine = math.max(1, Editor.getLineOf(self.src, self.src.totalLength))
+		self.modalPlaceholder = `Go to line (1-{maxLine})...`
+		self.modalEditor = Editor.new(tostring(curLine))
+		
+		Editor.moveTo(self.modalEditor, 0, false)
+		Editor.moveTo(self.modalEditor, self.modalEditor.totalLength, true)
+		self.modalStatus.Text = `/{maxLine}`
+	end
+
+	renderModal(self)
+	ScriptEditor.render(self)
+end
+
+const CtrlCommands: { [Enum.KeyCode]: KeyCommand } = {
+	[Enum.KeyCode.C] = function(self)
+		local sel = Editor.getSelection(self.src)
+		self.clipboard = if #sel > 0 then sel else getCurrentLineWithNewline(self)
+		return false
+	end,
+
+	[Enum.KeyCode.X] = function(self)
+		local src = self.src
+		local low, high = math.min(src.anchor, src.head), math.max(src.anchor, src.head)
+
+		if low ~= high then
+			self.clipboard = Editor.slice(src, low, high)
+			Editor.replace(src, low, high, "")
+		else
+			self.clipboard = getCurrentLineWithNewline(self)
+			Editor.deleteLine(src)
+		end
+
+		return true
+	end,
+
+	[Enum.KeyCode.V] = function(self)
+		if #self.clipboard > 0 then
+			Editor.insert(self.src, self.clipboard)
+		end
+		return true
+	end,
+
+	[Enum.KeyCode.Z] = function(self, _, shift)
+		if shift then
+			Editor.redo(self.src)
+		else
+			Editor.undo(self.src)
+		end
+		return true
+	end,
+
+	[Enum.KeyCode.Y] = function(self)
+		Editor.redo(self.src)
+		return true
+	end,
+
+	[Enum.KeyCode.A] = function(self)
+		Editor.moveTo(self.src, 0, false)
+		Editor.moveTo(self.src, self.src.totalLength, true)
+		return false
+	end,
+
+	[Enum.KeyCode.K] = function(self, _, shift)
+		if not shift then
+			return false
+		end
+		Editor.deleteLine(self.src)
+		return true
+	end,
+
+	[Enum.KeyCode.Slash] = function(self)
+		Editor.comment(self.src)
+		return true
+	end,
+
+	[Enum.KeyCode.F] = function(self)
+		openModal(self, "find")
+		return false
+	end,
+
+	[Enum.KeyCode.G] = function(self)
+		openModal(self, "goto")
+		return false
+	end,
+
+	[Enum.KeyCode.Minus] = function(self)
+		ScriptEditor.setFontSize(self, self.textLabel.TextSize - kZoomStep)
+		return true
+	end,
+
+	[Enum.KeyCode.Equals] = function(self)
+		ScriptEditor.setFontSize(self, self.textLabel.TextSize + kZoomStep)
+		return true
+	end,
+
+	[Enum.KeyCode.Zero] = function(self)
+		ScriptEditor.setFontSize(self, self.defaultTextSize)
+		return true
+	end,
+}
+
+const NavCommands: { [Enum.KeyCode]: KeyCommand } = {
+	[Enum.KeyCode.Backspace] = function(self, ctrl)
+		Editor.backspace(self.src, ctrl)
+		return true
+	end,
+
+	[Enum.KeyCode.Delete] = function(self, ctrl)
+		local src = self.src
 		if src.anchor ~= src.head then
 			Editor.backspace(src, false)
 		elseif src.head < src.totalLength then
 			Editor.moveHorizontal(src, 1, false, ctrl)
 			Editor.backspace(src, ctrl)
 		end
-	elseif keyCode == Enum.KeyCode.Up then
-		Editor.moveVertical(src, -1, shift, alt)
-	elseif keyCode == Enum.KeyCode.Down then
-		Editor.moveVertical(src, 1, shift, alt)
-	elseif keyCode == Enum.KeyCode.Left then
-		Editor.moveHorizontal(src, -1, shift, ctrl)
-	elseif keyCode == Enum.KeyCode.Right then
-		Editor.moveHorizontal(src, 1, shift, ctrl)
-	elseif keyCode == Enum.KeyCode.Return then
-		Editor.insert(src, "\n")
-	elseif keyCode == Enum.KeyCode.Tab then
-		Editor.insert(src, "\t")
-	elseif not ctrl and not alt then
-		local char = resolvePrintableChar(keyCode, shift or self.capsLock)
-		if not char then
-			return false
-		end
+		return true
+	end,
 
-		Editor.insert(src, char)
-	else
+	[Enum.KeyCode.Up] = function(self, _, shift, alt)
+		Editor.moveVertical(self.src, -1, shift, alt)
+		return true
+	end,
+
+	[Enum.KeyCode.Down] = function(self, _, shift, alt)
+		Editor.moveVertical(self.src, 1, shift, alt)
+		return true
+	end,
+
+	[Enum.KeyCode.Left] = function(self, ctrl, shift)
+		Editor.moveHorizontal(self.src, -1, shift, ctrl)
+		return true
+	end,
+
+	[Enum.KeyCode.Right] = function(self, ctrl, shift)
+		Editor.moveHorizontal(self.src, 1, shift, ctrl)
+		return true
+	end,
+
+	[Enum.KeyCode.Return] = function(self)
+		Editor.insert(self.src, "\n")
+		return true
+	end,
+
+	[Enum.KeyCode.Tab] = function(self, _, shift)
+		Editor.tab(self.src, shift)
+		return true
+	end,
+}
+
+local function handleModalKey(self: ScriptEditor, keyCode: Enum.KeyCode, ctrl: boolean, shift: boolean, alt: boolean): boolean
+	local modalEditor = self.modalEditor
+
+	if keyCode == Enum.KeyCode.Escape then
+		closeModal(self)
+		return false
+	elseif keyCode == Enum.KeyCode.Return then
+		if self.activeModal == "goto" then
+			local text = Editor.slice(modalEditor, 0, modalEditor.totalLength)
+			local lineStr, colStr = string.match(text, "^(%d+):?(%d*)$")
+			
+			local targetLine = if lineStr then tonumber(lineStr) else nil
+			local targetCol = if colStr and #colStr > 0 then math.max(0, (tonumber(colStr) :: number) - 1) else nil
+			if targetLine then
+				Editor.gotoLine(self.src, targetLine, targetCol)
+			end
+			
+			closeModal(self)
+		else
+			stepFind(self, shift)
+		end
+		return false
+	elseif keyCode == Enum.KeyCode.F3 then
+		stepFind(self, shift)
 		return false
 	end
 
+	-- Reuse single-line actions lol
+	local mutated = false
+	local repeatable = false
+
+	if ctrl then
+		if keyCode == Enum.KeyCode.A then
+			Editor.moveTo(modalEditor, 0, false)
+			Editor.moveTo(modalEditor, modalEditor.totalLength, true)
+		elseif keyCode == Enum.KeyCode.C then
+			self.clipboard = Editor.getSelection(modalEditor)
+		elseif keyCode == Enum.KeyCode.X then
+			local low, high = math.min(modalEditor.anchor, modalEditor.head), math.max(modalEditor.anchor, modalEditor.head)
+			
+			if low ~= high then
+				self.clipboard = Editor.slice(modalEditor, low, high)
+				Editor.replace(modalEditor, low, high, "")
+				mutated = true
+			end
+		elseif keyCode == Enum.KeyCode.V and #self.clipboard > 0 then
+			local clean = string.gsub(self.clipboard, "\n", "")
+			Editor.insert(modalEditor, clean)
+			mutated = true
+			repeatable = true
+		elseif keyCode == Enum.KeyCode.Z then
+			if shift then Editor.redo(modalEditor) else Editor.undo(modalEditor) end
+			mutated = true
+			repeatable = true
+		elseif keyCode == Enum.KeyCode.F then
+			openModal(self, "find")
+			return false
+		elseif keyCode == Enum.KeyCode.G then
+			openModal(self, "goto")
+			return false
+		end
+	elseif keyCode == Enum.KeyCode.Backspace then
+		Editor.backspace(modalEditor, ctrl)
+		mutated = true
+		repeatable = true
+	elseif keyCode == Enum.KeyCode.Delete then
+		if modalEditor.anchor ~= modalEditor.head then
+			Editor.backspace(modalEditor, false)
+		elseif modalEditor.head < modalEditor.totalLength then
+			Editor.moveHorizontal(modalEditor, 1, false, ctrl)
+			Editor.backspace(modalEditor, ctrl)
+		end
+		mutated = true
+		repeatable = true
+	elseif keyCode == Enum.KeyCode.Left then
+		Editor.moveHorizontal(modalEditor, -1, shift, ctrl)
+		repeatable = true
+	elseif keyCode == Enum.KeyCode.Right then
+		Editor.moveHorizontal(modalEditor, 1, shift, ctrl)
+		repeatable = true
+	elseif not ctrl and not alt then
+		local char = resolvePrintableChar(keyCode, shift or self.capsLock)
+		if char then
+			Editor.insert(modalEditor, char)
+			mutated = true
+			repeatable = true
+		end
+	end
+
+	if mutated and self.activeModal == "find" then
+		updateLiveSearch(self)
+	end
+
+	renderModal(self)
 	ScriptEditor.render(self)
-	return true
+	return repeatable
+end
+
+function ScriptEditor.handleKey(self: ScriptEditor, keyCode: Enum.KeyCode, ctrl: boolean, shift: boolean, alt: boolean): boolean
+	if self.activeModal then
+		return handleModalKey(self, keyCode, ctrl, shift, alt)
+	end
+	
+	if keyCode == Enum.KeyCode.CapsLock then
+		self.capsLock = not self.capsLock
+		return false
+	end
+	
+	-- Find a command
+	local cmd = if ctrl then CtrlCommands[keyCode] else NavCommands[keyCode]
+	if cmd then
+		local repeatable = cmd(self, ctrl, shift, alt)
+		ScriptEditor.render(self)
+		
+		return repeatable
+	end
+	
+	-- Base keycodes then
+	local navWithMods = NavCommands[keyCode]
+	if navWithMods then
+		local repeatable = navWithMods(self, ctrl, shift, alt)
+		ScriptEditor.render(self)
+		
+		return repeatable
+	end
+	
+	-- Then it's just a character
+	if not ctrl and not alt then
+		local char = resolvePrintableChar(keyCode, shift or self.capsLock)
+		if char then
+			Editor.insert(self.src, char)
+			ScriptEditor.render(self)
+			return true
+		end
+	end
+
+	return false
 end
 
 function ScriptEditor.heartbeat(self: ScriptEditor, dt: number)
@@ -369,9 +802,62 @@ function ScriptEditor.new(textLabel: TextLabel, source: string?): ScriptEditor
 	lineNumbers.BackgroundColor3 = Theme.Background
 	lineNumbers.TextColor3 = Theme.GutterText
 
-	local highlightFolder = Instance.new("Folder")
-	highlightFolder.Name = "SelectionHighlights"
-	highlightFolder.Parent = textLabel
+	local highlightFolder: Folder = e("Folder", {
+		Name = "SelectionHighlights",
+		Parent = textLabel,
+	})
+
+	local modalCaret: Frame = e("Frame", {
+		Name = "Caret",
+		Size = UDim2.fromOffset(1, 16),
+		BackgroundColor3 = Theme.Caret,
+		BorderSizePixel = 0,
+		ZIndex = textLabel.ZIndex + 7,
+	})
+
+	local modalInputLabel: TextLabel = e("TextLabel", {
+		Name = "Input",
+		Position = UDim2.fromOffset(8, 2),
+		Size = UDim2.new(1, -84, 1, -4),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.Foreground,
+		FontFace = textLabel.FontFace,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClipsDescendants = true,
+		ZIndex = textLabel.ZIndex + 6,
+	}, {
+		Caret = modalCaret,
+	})
+
+	local modalStatus: TextLabel = e("TextLabel", {
+		Name = "Status",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -8, 0, 2),
+		Size = UDim2.new(0, 72, 1, -4),
+		BackgroundTransparency = 1,
+		TextColor3 = Theme.GutterText,
+		FontFace = textLabel.FontFace,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		ZIndex = textLabel.ZIndex + 6,
+	})
+
+	local modalFrame: Frame = e("Frame", {
+		Name = "SearchModal",
+		AnchorPoint = Vector2.new(1, 0),
+		BorderSizePixel = 0,
+		Position = UDim2.new(1, -12, 0, 8),
+		Size = UDim2.fromOffset(280, 32),
+		BackgroundColor3 = Color3.fromRGB(37, 37, 38),
+		BorderColor3 = Color3.fromRGB(69, 69, 69),
+		ZIndex = textLabel.ZIndex + 5,
+		Visible = false,
+		Parent = textLabel,
+	}, {
+		Input = modalInputLabel,
+		Status = modalStatus,
+	})
 
 	-- just something man
 	local params = Instance.new("GetTextBoundsParams")
@@ -389,6 +875,17 @@ function ScriptEditor.new(textLabel: TextLabel, source: string?): ScriptEditor
 		caretLabel = caretLabel,
 		highlightFolder = highlightFolder,
 		highlightPool = {},
+		matchPool = {},
+
+		matches = {},
+		searchQuery = "",
+		activeModal = nil,
+		modalEditor = Editor.new(""),
+		modalPlaceholder = "",
+		modalFrame = modalFrame,
+		modalInputLabel = modalInputLabel,
+		modalCaret = modalCaret,
+		modalStatus = modalStatus,
 
 		boundsParams = params,
 		defaultTextSize = textLabel.TextSize,
@@ -402,8 +899,11 @@ function ScriptEditor.new(textLabel: TextLabel, source: string?): ScriptEditor
 		nextRepeatTime = 0,
 
 		connections = {},
+
+		lastClickTime = 0.0,
+		lastClickPos = 0,
 	}
-	
+
 	-- sorry for the crust lol
 	-- lwky making your own ui system for this is a pain
 	-- in the ass to do
@@ -441,12 +941,30 @@ function ScriptEditor.new(textLabel: TextLabel, source: string?): ScriptEditor
 				self.nextRepeatTime = kRepeatDelay
 			end
 		elseif input.UserInputType == Enum.UserInputType.MouseButton1 then
-			self.dragging = true
+			if self.activeModal then
+				closeModal(self)
+			end
 
 			local position = Vector2.new(input.Position.X, input.Position.Y) - self.textLabel.AbsolutePosition
 			local lineHeight = self.textLabel.TextSize * self.textLabel.LineHeight
 			local id = Editor.getPositionFromCursor(self.src, self.charWidth, position.X, position.Y, lineHeight)
-			Editor.moveTo(self.src, id, isShiftDown())
+
+			local now = os.clock()
+			local isDoubleClick = (now - self.lastClickTime <= 0.35) and (math.abs(id - self.lastClickPos) <= 1)
+			self.lastClickTime = now
+			self.lastClickPos = id
+
+			if isDoubleClick then
+				-- Bang select word
+				self.dragging = false
+				local wordLow, wordHigh = Editor.getWordBounds(self.src, id)
+				Editor.moveTo(self.src, wordLow, false)
+				Editor.moveTo(self.src, wordHigh, true)
+			else
+				-- Nah we dont
+				self.dragging = true
+				Editor.moveTo(self.src, id, isShiftDown())
+			end
 
 			ScriptEditor.render(self)
 		end
